@@ -1,0 +1,110 @@
+name: Build libalbakry_cheat.so (arm64-v8a 16KB)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'albakry_cheat.c'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'albakry_cheat.c'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+jobs:
+  build-arm64:
+    name: Build & Verify arm64-v8a (16KB Page Aligned)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate Android NDK Toolchain
+        id: ndk
+        run: |
+          set -euo pipefail
+          NDK_DIR=""
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            NDK_DIR="${ANDROID_NDK_LATEST_HOME}"
+          elif [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "${ANDROID_NDK_HOME}" ]; then
+            NDK_DIR="${ANDROID_NDK_HOME}"
+          elif [ -n "${ANDROID_HOME:-}" ] && [ -d "${ANDROID_HOME}/ndk" ]; then
+            NDK_DIR="$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+
+          if [ -z "${NDK_DIR}" ] || [ ! -d "${NDK_DIR}" ]; then
+            echo "Installing Android NDK r27 via sdkmanager..."
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_DIR="${ANDROID_HOME}/ndk/27.2.12479018"
+          fi
+
+          TOOLCHAIN_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using NDK: ${NDK_DIR}"
+          test -x "${TOOLCHAIN_BIN}/aarch64-linux-android24-clang"
+          test -x "${TOOLCHAIN_BIN}/llvm-strip"
+          test -x "${TOOLCHAIN_BIN}/llvm-readelf"
+          echo "toolchain_bin=${TOOLCHAIN_BIN}" >> "${GITHUB_OUTPUT}"
+
+      - name: Compile & Strip libalbakry_cheat.so
+        run: |
+          set -euo pipefail
+          BIN="${{ steps.ndk.outputs.toolchain_bin }}"
+
+          "${BIN}/aarch64-linux-android24-clang" \
+            -shared -fPIC -fvisibility=hidden \
+            -O2 -Wall -Wextra -Werror -pthread \
+            -Wl,-z,max-page-size=16384 \
+            albakry_cheat.c \
+            -llog \
+            -o libalbakry_cheat.so
+
+          "${BIN}/llvm-strip" --strip-unneeded libalbakry_cheat.so
+          ls -lh libalbakry_cheat.so
+
+      - name: Verify 16KB Alignment (0x4000) & Exported JNI Symbols
+        run: |
+          set -euo pipefail
+          BIN="${{ steps.ndk.outputs.toolchain_bin }}"
+
+          echo "=== ELF Program Headers ==="
+          "${BIN}/llvm-readelf" -lW libalbakry_cheat.so
+
+          LOAD_COUNT=$("${BIN}/llvm-readelf" -lW libalbakry_cheat.so | awk '$1 == "LOAD" { count++ } END { print count+0 }')
+          BAD_ALIGN=$("${BIN}/llvm-readelf" -lW libalbakry_cheat.so | awk '$1 == "LOAD" && $NF != "0x4000" { print $0 }')
+
+          if [ "${LOAD_COUNT}" -eq 0 ] || [ -n "${BAD_ALIGN}" ]; then
+            echo "ERROR: LOAD segments are not aligned to 0x4000 (16KB)!"
+            echo "${BAD_ALIGN}"
+            exit 1
+          fi
+          echo "Verified all ${LOAD_COUNT} LOAD segments have Align 0x4000 (16KB)."
+
+          echo "=== Dynamic JNI Exports ==="
+          "${BIN}/llvm-readelf" --dyn-syms -W libalbakry_cheat.so | grep -E "Java_org_stronghold_port_AlbakryCheat_|JNI_On"
+
+          for sym in \
+            Java_org_stronghold_port_AlbakryCheat_nativeDetectVariant \
+            Java_org_stronghold_port_AlbakryCheat_nativeCheatAction \
+            Java_org_stronghold_port_AlbakryCheat_nativeSetFreezeMask \
+            Java_org_stronghold_port_AlbakryCheat_nativeGetFreezeMask \
+            Java_org_stronghold_port_AlbakryCheat_nativeStopAll \
+            JNI_OnLoad \
+            JNI_OnUnload; do
+            "${BIN}/llvm-readelf" --dyn-syms -W libalbakry_cheat.so | grep -q "${sym}" || {
+              echo "ERROR: Missing exported JNI symbol: ${sym}"
+              exit 1
+            }
+          done
+          echo "All required JNI symbols verified."
+
+      - name: Upload libalbakry_cheat_arm64 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libalbakry_cheat_arm64
+          path: libalbakry_cheat.so
+          if-no-files-found: error
+          retention-days: 90
